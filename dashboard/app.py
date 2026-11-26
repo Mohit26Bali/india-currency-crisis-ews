@@ -11,6 +11,8 @@ from dash import dcc, html, Input, Output, callback
 import dash_bootstrap_components as dbc
 import shap
 import xgboost as xgb
+import json
+from src.models import ews
 
 # ── Paths ──────────────────────────────────────────────────────────────────────
 BASE = os.path.dirname(os.path.dirname(__file__))
@@ -24,27 +26,30 @@ df_panel   = pd.read_csv(os.path.join(DATA, 'india_panel_features.csv'),    pars
 df_regimes = pd.read_csv(os.path.join(DATA, 'india_regimes.csv'),           parse_dates=['date'])
 df_anomaly = pd.read_csv(os.path.join(DATA, 'anomaly_signals.csv'),         parse_dates=['date'])
 
-# Merge order must match notebook 07: anomaly first, then regimes
+# Descriptive extras (regimes, anomaly signals) are only for display; they are NOT model inputs.
 df_panel = df_panel.merge(df_anomaly, on='date', how='left')
 df_panel = df_panel.merge(df_regimes, on='date', how='left')
-df_panel = df_panel.reset_index(drop=True)
+df_panel = df_panel.merge(df_full[['date', 'crisis_prob', 'prediction_kind']], on='date', how='left')
+df_panel = df_panel.sort_values('date').reset_index(drop=True)
+
+# ── Results: one source of truth ──────────────────────────────────────────────
+# Every number shown below comes from reports/metrics.json (written by notebook 07 / python -m src.models.build),
+# so the dashboard cannot disagree with the README.
+with open(os.path.join(BASE, 'reports', 'metrics.json'), encoding='utf-8') as fh:
+    METRICS = json.load(fh)
+FORECAST  = METRICS['forecast']
+TEST      = FORECAST['test']
+THRESHOLD = float(FORECAST['selection']['threshold'])
 
 # ── Load model + SHAP ─────────────────────────────────────────────────────────
 model = xgb.XGBClassifier()
 model.load_model(MODEL_PATH)
 
-DROP_COLS   = ['date', 'year', 'crisis', 'episode_name']
-feature_cols = [c for c in df_panel.columns
-                if c not in DROP_COLS and pd.api.types.is_numeric_dtype(df_panel[c])]
-
-def clean(X):
-    return X.replace([np.inf, -np.inf], np.nan).fillna(X.median())
-
-X_all       = clean(df_panel[feature_cols])
-explainer   = shap.TreeExplainer(model)
-shap_values = explainer.shap_values(X_all)
-
-THRESHOLD   = 0.404
+# The model's inputs for each month: only information known by the end of the previous month (see src/models/ews.py).
+feature_cols = ews.model_features()
+X_all        = ews.forecast_features(df_panel)[feature_cols]
+explainer    = shap.TreeExplainer(model)
+shap_values  = explainer.shap_values(X_all)
 
 CRISIS_EPISODES = {
     'BOP Crisis 1991':           ('1991-06-01', '1991-12-01'),
@@ -66,19 +71,21 @@ app = dash.Dash(
 )
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
+# The score is a relative alert score (the model weights crisis months heavily), not a calibrated probability.
+# Tiers are therefore expressed against the alert threshold chosen on the validation episodes.
 def risk_color(prob):
-    if prob >= 0.6:
+    if prob >= 10 * THRESHOLD:
         return '#e74c3c'
     if prob >= THRESHOLD:
         return '#f39c12'
     return '#2ecc71'
 
 def risk_label(prob):
-    if prob >= 0.6:
-        return 'HIGH RISK'
+    if prob >= 10 * THRESHOLD:
+        return 'HIGH SCORE'
     if prob >= THRESHOLD:
-        return 'ELEVATED'
-    return 'LOW RISK'
+        return 'ALERT'
+    return 'NO ALERT'
 
 # ── Current risk values ───────────────────────────────────────────────────────
 latest      = df_full.iloc[-1]
@@ -105,27 +112,23 @@ navbar = dbc.Navbar(
 
 # ── Section 1: Risk Monitor ────────────────────────────────────────────────────
 def make_gauge(prob):
+    ratio = prob / THRESHOLD
     fig = go.Figure(go.Indicator(
-        mode='gauge+number+delta',
-        value=round(prob * 100, 1),
-        delta={'reference': THRESHOLD * 100, 'suffix': '%', 'valueformat': '.1f'},
-        number={'suffix': '%', 'font': {'size': 48, 'color': risk_color(prob)}},
+        mode='gauge+number',
+        value=round(ratio, 2),
+        number={'suffix': '×', 'font': {'size': 48, 'color': risk_color(prob)}},
         gauge={
-            'axis': {'range': [0, 100], 'tickwidth': 1, 'tickcolor': '#aaa'},
+            'axis': {'range': [0, 20], 'tickwidth': 1, 'tickcolor': '#aaa'},
             'bar': {'color': risk_color(prob), 'thickness': 0.3},
             'bgcolor': '#2c2c2c',
             'steps': [
-                {'range': [0, THRESHOLD * 100], 'color': '#1a3a1a'},
-                {'range': [THRESHOLD * 100, 60], 'color': '#3a3010'},
-                {'range': [60, 100], 'color': '#3a1010'},
+                {'range': [0, 1], 'color': '#1a3a1a'},
+                {'range': [1, 10], 'color': '#3a3010'},
+                {'range': [10, 20], 'color': '#3a1010'},
             ],
-            'threshold': {
-                'line': {'color': '#f39c12', 'width': 3},
-                'thickness': 0.8,
-                'value': THRESHOLD * 100,
-            },
+            'threshold': {'line': {'color': '#f39c12', 'width': 3}, 'thickness': 0.8, 'value': 1},
         },
-        title={'text': f'Crisis Probability<br><span style="font-size:0.8em;color:#aaa">{latest_date}</span>'},
+        title={'text': f'Score vs alert threshold ({THRESHOLD:.3f})<br><span style="font-size:0.8em;color:#aaa">{latest_date}</span>'},
     ))
     fig.update_layout(
         paper_bgcolor='#222', font_color='#fff',
@@ -133,43 +136,54 @@ def make_gauge(prob):
     )
     return fig
 
+def _range(ci):
+    return 'n/a' if not ci else f'{ci[0]:.2f} to {ci[1]:.2f}'
+
 kpi_cards = dbc.Row([
     dbc.Col(dbc.Card([
         dbc.CardBody([
-            html.P('Current Risk Status', className='text-muted small mb-1'),
+            html.P('Latest month status', className='text-muted small mb-1'),
             html.H3(risk_label(latest_prob),
                     style={'color': risk_color(latest_prob), 'fontWeight': 'bold'}),
-            html.P(f'P(crisis) = {latest_prob:.3f}', className='mb-0 text-secondary'),
+            html.P(f'score {latest_prob:.3f} = {latest_prob / THRESHOLD:.1f}× the alert threshold',
+                   className='mb-0 text-secondary'),
         ])
     ], color='dark', outline=True), width=3),
 
     dbc.Col(dbc.Card([
         dbc.CardBody([
-            html.P('AUC-ROC (test set)', className='text-muted small mb-1'),
-            html.H3('0.780', style={'color': '#3498db', 'fontWeight': 'bold'}),
-            html.P('vs 0.50 random baseline', className='mb-0 text-secondary'),
+            html.P('AUC-ROC (test years, forecast)', className='text-muted small mb-1'),
+            html.H3(f"{TEST['auc_roc']:.2f}", style={'color': '#3498db', 'fontWeight': 'bold'}),
+            html.P(f"95% range {_range(TEST['ci95']['auc_roc'])}; random = 0.50", className='mb-0 text-secondary'),
         ])
     ], color='dark', outline=True), width=3),
 
     dbc.Col(dbc.Card([
         dbc.CardBody([
-            html.P('AUC-PR (test set)', className='text-muted small mb-1'),
-            html.H3('0.367', style={'color': '#9b59b6', 'fontWeight': 'bold'}),
-            html.P('3.3× better than random', className='mb-0 text-secondary'),
+            html.P('AUC-PR (test years, forecast)', className='text-muted small mb-1'),
+            html.H3(f"{TEST['auc_pr']:.2f}", style={'color': '#9b59b6', 'fontWeight': 'bold'}),
+            html.P(f"random = {TEST['prevalence']:.2f}", className='mb-0 text-secondary'),
         ])
     ], color='dark', outline=True), width=3),
 
     dbc.Col(dbc.Card([
         dbc.CardBody([
-            html.P('Crisis Recall', className='text-muted small mb-1'),
-            html.H3('91.7%', style={'color': '#2ecc71', 'fontWeight': 'bold'}),
-            html.P('at threshold 0.404', className='mb-0 text-secondary'),
+            html.P('Alerts in the test years', className='text-muted small mb-1'),
+            html.H3(f"{TEST['flagged_months']} of {TEST['months']} months", style={'color': '#f39c12', 'fontWeight': 'bold'}),
+            html.P(f"recall {TEST['recall']:.0%}, precision {TEST['precision']:.0%}", className='mb-0 text-secondary'),
         ])
     ], color='dark', outline=True), width=3),
 ], className='mb-4')
 
 monitor_section = html.Div([
     html.H4('Risk Monitor', className='text-white mb-3', id='monitor'),
+    dbc.Alert([
+        html.Strong('Research prototype, modest skill. '),
+        'The forecast uses only data known by the end of the previous month and was tuned without looking at the test '
+        f"years. Even so its test AUC-ROC range ({_range(TEST['ci95']['auc_roc'])}) includes 0.5, and it flags "
+        f"{TEST['flagged_months']} of {TEST['months']} test months. The score is a relative alert score, not a calibrated "
+        'probability. See the README for the full results and limits.',
+    ], color='warning', className='small'),
     kpi_cards,
     dbc.Row([
         dbc.Col(dcc.Graph(id='gauge-chart', figure=make_gauge(latest_prob)), width=5),
@@ -193,7 +207,7 @@ timeline_section = html.Div([
                         options=[
                             {'label': ' Show crisis shading', 'value': 'shading'},
                             {'label': ' Show threshold line', 'value': 'threshold'},
-                            {'label': ' Show anomaly signals', 'value': 'anomaly'},
+                            {'label': ' Show CUSUM signals (descriptive)', 'value': 'anomaly'},
                         ],
                         value=['shading', 'threshold'],
                         id='timeline-toggles',
@@ -246,6 +260,8 @@ shap_section = html.Div([
 # ── Section 4: Regimes ─────────────────────────────────────────────────────────
 regimes_section = html.Div([
     html.H4('Macro Regime Analysis', className='text-white mb-1', id='regimes'),
+    html.P('Descriptive only: the regimes were fitted on the whole 1991 to 2023 history, so they are not model inputs.',
+           className='text-muted small mb-2'),
     html.P('K-means clustering (K=3) groups each month by its macro feature vector.',
            className='text-muted mb-3'),
     dbc.Row([
@@ -330,12 +346,13 @@ def update_trend(_):
         marker=dict(size=6), name='P(crisis)',
     ))
     fig.add_hline(y=THRESHOLD, line_dash='dash', line_color='#f39c12',
-                  annotation_text=f'Threshold {THRESHOLD}', annotation_position='bottom right')
+                  annotation_text=f'Threshold {THRESHOLD:.3f}', annotation_position='bottom right')
     fig.update_layout(
         paper_bgcolor='#222', plot_bgcolor='#2a2a2a',
         font_color='#ccc', margin=dict(t=20, b=30, l=40, r=20),
         height=260, showlegend=False,
-        xaxis=dict(gridcolor='#333'), yaxis=dict(gridcolor='#333', range=[0, 1]),
+        xaxis=dict(gridcolor='#333'),
+        yaxis=dict(gridcolor='#333', range=[0, max(THRESHOLD * 3, float(recent['crisis_prob'].max()) * 1.3)]),
     )
     return fig
 
@@ -358,18 +375,23 @@ def update_timeline(toggles):
                 annotation_font_size=9, annotation_font_color='#e74c3c',
             )
 
-    # Probability line
-    fig.add_trace(go.Scatter(
-        x=df_full['date'], y=df_full['crisis_prob'],
-        mode='lines', line=dict(color='#3498db', width=1.5),
-        name='P(crisis)', fill='tozeroy',
-        fillcolor='rgba(52,152,219,0.1)',
-    ))
+    # Probability, split by where each number comes from (in-sample months look better than they should)
+    kind_style = {
+        'in_sample':   ('In-sample (model trained on these months)', '#7f8c8d'),
+        'out_of_fold': ('Out-of-fold (held-out validation)',         '#2ecc71'),
+        'test':        ('Test years 2015 to 2023',                  '#3498db'),
+    }
+    for kind, (label, color) in kind_style.items():
+        part = df_full[df_full['prediction_kind'] == kind]
+        fig.add_trace(go.Scatter(
+            x=part['date'], y=part['crisis_prob'],
+            mode='markers', marker=dict(color=color, size=5), name=label,
+        ))
 
     # Threshold
     if 'threshold' in toggles:
         fig.add_hline(y=THRESHOLD, line_dash='dash', line_color='#f39c12',
-                      annotation_text=f'Threshold ({THRESHOLD})',
+                      annotation_text=f'Threshold ({THRESHOLD:.3f})',
                       annotation_position='top right')
 
     # CUSUM anomaly signals
@@ -447,9 +469,10 @@ def update_shap(idx):
 
     info = [
         dbc.Badge(date_str, color='primary', className='me-2'),
+        dbc.Badge(str(row.get('prediction_kind', '')).replace('_', ' '), color='secondary', className='me-2'),
         dbc.Badge(
-            f'P(crisis) = {prob:.3f}',
-            color='danger' if prob >= 0.6 else 'warning' if prob >= THRESHOLD else 'success',
+            f'score = {prob:.3f}',
+            color='danger' if prob >= 10 * THRESHOLD else 'warning' if prob >= THRESHOLD else 'success',
         ),
         html.Span(f'  Base value: {base_val:.3f}', className='text-muted ms-2 small'),
     ]
@@ -569,4 +592,5 @@ def update_granger(_):
 
 
 if __name__ == '__main__':
-    app.run(debug=True, port=8050)
+    # Debug mode exposes an interactive debugger to anyone who can reach the port, so it is opt-in: DASH_DEBUG=1
+    app.run(debug=os.environ.get('DASH_DEBUG') == '1', host='127.0.0.1', port=8050)

@@ -1,90 +1,105 @@
 # India Early Warning System for Currency Crises
 
-A machine learning pipeline that predicts the probability of a currency crisis in India one month ahead, using monthly macroeconomic data from 1991 to 2023. The system combines XGBoost classification, SHAP explainability, unsupervised regime clustering, anomaly detection, and Granger causality analysis.
+A machine-learning pipeline that estimates, for each month since 1991, the probability that India is in a currency-crisis month, using monthly macroeconomic data. It combines an XGBoost classifier, SHAP explainability, unsupervised regime clustering, anomaly detection and Granger causality analysis, with a Plotly Dash dashboard.
+
+**Status: a research prototype with modest predictive skill.** Read the results below before relying on any score. They are honest numbers: the model's settings are chosen without looking at the test years, and the test result is reported with its uncertainty and next to a no-model baseline.
+
+---
+
+## Results
+
+<!-- METRICS:START -->
+_Generated from `reports/metrics.json` on 2026-11-26 by `python -m src.models.build`. Do not edit by hand._
+
+**Test period 2015-01 to 2023-12** (108 months, 12 of them crisis months: one episode, 2022). The number of trees and the alert threshold were chosen on training-period validation episodes only; the test years were scored once.
+
+| | AUC-ROC (95% range) | AUC-PR (random = 0.11) | Precision | Recall | Months flagged |
+|---|---|---|---|---|---|
+| **Forecast**: month t from data known by end of t-1 | **0.64** (0.44 to 0.81) | 0.16 (0.03 to 0.46) | 15% | 83% | 66 of 108 |
+| Nowcast: may also read month t's own rupee move | 0.71 (0.46 to 0.87) | 0.21 (0.03 to 0.55) | 18% | 83% | 55 of 108 |
+| Baseline, no model: "crisis if last month was" | 0.95 | 0.85 | 92% | 92% | 12 of 108 |
+
+The forecast is **modest**: its AUC-ROC range (0.44 to 0.81) includes 0.5, and it flags 66 of 108 test months at a threshold of 0.007, so 56 of those alerts were false alarms. The "same as last month" rule beats it because crisis months come in runs; the model's value, if any, is that it raised its probability before episodes began:
+
+| Episode | Evaluated | Crisis months flagged | First alert | Lead before start |
+|---|---|---|---|---|
+| Asian Contagion (1997-10 to 1998-03) | held-out validation | 5 of 6 | 1996-12 | 10 months before |
+| GFC (2008-09 to 2009-03) | held-out validation | 4 of 7 | 2008-10 | 1 month after |
+| Taper Tantrum (2013-05 to 2013-08) | held-out validation | 3 of 4 | 2012-05 | 12 months before |
+| 2022 Rupee Depreciation (2022-01 to 2022-12) | test (2022) | 10 of 12 | 2021-02 | 11 months before |
+
+Validation (3 held-out episodes inside the training years): forecast AUC-ROC 0.59, AUC-PR 0.25 (random = 0.19). Features used: 36. Months before 1992-04 are excluded (too little history for the rolling features).
+
+Features that move the forecast most (mean absolute SHAP value over the test months): `inr_deviation_6m`, `dxy_change_3m`, `inflation_yoy`, `reserves_chg_24m`, `money_growth`.
+<!-- METRICS:END -->
+
+### How to read this
+
+- **Forecast vs nowcast.** The forecast answers the early-warning question: given everything known by the end of last month, is this month a crisis month? The nowcast may also use this month's own rupee move, so it measures how well an already-visible crisis is *recognised*. Only the forecast is an early warning.
+- **One test episode.** The test years contain a single crisis (2022, 12 months), so every test number is noisy. The 95% ranges come from a moving-block bootstrap and are wide on purpose.
+- **Crisis months come in runs**, so "same as last month" is a very strong baseline for month-by-month accuracy. It cannot warn of anything before an episode starts; the table of lead times shows what the model adds.
+- **Not trading or policy advice.** This is a study of five historical episodes.
+
+### Why these numbers are lower than the project's first numbers
+
+The first version of this project reported AUC-ROC 0.780, AUC-PR 0.367, recall 91.7% and precision 28.2%. Those numbers were overstated, for reasons that are now fixed and covered by tests:
+
+| In the first version | Now |
+|---|---|
+| The number of trees and the alert threshold (0.404) were chosen **on the test set** | Both are chosen on held-out validation episodes inside the training years; the test years are scored once |
+| The model predicted month *t* using month *t*'s own rupee move and CPI (a nowcast, called "one month ahead") | The forecast only uses data known by the end of month *t-1*; annual World Bank data is lagged 12 months. The nowcast is reported separately |
+| Raw trending levels (rupee rate, CPI level, dollar index, reserves in USD) were inputs, so a tree could read "higher than ever" as "crisis" | Only changes and ratios are used |
+| Regime clusters and CUSUM / Isolation Forest signals, fitted on all 1991 to 2023, were inputs; missing values were filled with the test set's median | They are not model inputs (they remain descriptive analysis); no imputation is done |
+| No comparison with a simple baseline, no uncertainty | Baseline, 95% ranges, lead times and false alarms are reported |
 
 ---
 
 ## What This Project Does
 
-India has experienced five distinct currency crisis episodes since 1991:
+India has experienced five distinct currency-crisis episodes since 1991, hand-labelled in `data/labels/india_crisis_episodes.csv`:
 
 | Episode                 | Period            | Trigger                                   |
 | ----------------------- | ----------------- | ----------------------------------------- |
-| BOP Crisis              | Jun–Dec 1991      | Balance of payments collapse, IMF bailout |
-| Asian Contagion         | Oct 1997–Mar 1998 | Regional contagion from Southeast Asia    |
-| Global Financial Crisis | Sep 2008–Mar 2009 | Dollar surge, capital outflows            |
-| Taper Tantrum           | May–Aug 2013      | Fed signalling QE tapering, EM selloff    |
-| Rupee Depreciation      | Jan–Dec 2022      | Fed rate hike cycle, DXY surge            |
+| BOP Crisis              | Jun to Dec 1991   | Balance of payments collapse, IMF bailout |
+| Asian Contagion         | Oct 1997 to Mar 1998 | Regional contagion from Southeast Asia |
+| Global Financial Crisis | Sep 2008 to Mar 2009 | Dollar surge, capital outflows         |
+| Taper Tantrum           | May to Aug 2013   | Fed signalling QE tapering, EM selloff    |
+| Rupee Depreciation      | Jan to Dec 2022   | Fed rate hike cycle, DXY surge            |
 
-The pipeline builds a monthly crisis probability score (0–1) for India. At the optimal threshold of 0.40, the model achieves:
-
-- **AUC-ROC: 0.780** (vs 0.50 random baseline)
-- **AUC-PR: 0.367** (vs 0.111 random baseline — 3.3× better than random)
-- **Recall: 91.7%** — catches almost every real crisis month
-- **Precision: 28.2%** — acceptable false alarm rate for a warning system
+The 1991 episode starts at the very beginning of the data, before the rolling features have enough history, so it is not used to train or test the model (it stays in the descriptive notebooks).
 
 ---
 
 ## Folder Structure
 
 ```text
-Project/
-│
-├── data/
-│   ├── raw/                        # Data fetched from APIs (never edit manually)
-│   │   ├── india_monthly_fred.csv      # Monthly FRED data: INR/USD, CPI, Fed Funds, DXY
-│   │   ├── india_annual_worldbank.csv  # Annual World Bank data: GDP, reserves, debt, etc.
-│   │   └── india_crisis_labels.csv     # Monthly crisis labels (0/1) for all 396 months
-│   │
-│   ├── processed/                  # Engineered features, train/test splits, predictions
-│   │   ├── india_panel_features.csv    # Full panel: 396 months × 43 features
-│   │   ├── train.csv                   # 1991–2014 (288 months)
-│   │   ├── test.csv                    # 2015–2023 (108 months)
-│   │   ├── india_regimes.csv           # K-means regime label per month (K=3)
-│   │   ├── anomaly_signals.csv         # CUSUM + Isolation Forest signals per month
-│   │   ├── india_test_predictions.csv  # Model probabilities on test set
-│   │   └── india_full_predictions.csv  # Model probabilities on full 1991–2023 panel
-│   │
-│   └── labels/
-│       └── india_crisis_episodes.csv   # Hand-labelled crisis episodes with episode names
-│
-├── notebooks/                      # Run in order 01 → 07
-│   ├── 01_data_collection.ipynb        # Fetch from FRED and World Bank APIs
-│   ├── 02_data_preparation.ipynb       # Merge, impute, engineer features, train/test split
-│   ├── 03_eda.ipynb                    # Exploratory analysis and visualisations
-│   ├── 04_clustering.ipynb             # K-means regime clustering
-│   ├── 05_anomaly_detection.ipynb      # CUSUM and Isolation Forest anomaly detection
-│   ├── 06_causal_analysis.ipynb        # Granger causality tests on transmission chain
-│   └── 07_forecasting_model.ipynb      # XGBoost training, evaluation, SHAP explanations
-│
-├── src/
-│   ├── data/
-│   │   └── india_collector.py          # Functions to fetch FRED and World Bank data
-│   ├── features/
-│   │   └── engineer.py                 # FeatureEngineer class: all rolling feature logic
-│   └── utils/
-│       └── temporal.py                 # assert_no_lookahead() — look-ahead bias checker
-│
-├── reports/
-│   ├── figures/                    # All plots saved by notebooks
-│   │   ├── inr_usd_timeline.png
-│   │   ├── macro_indicators_timeline.png
-│   │   ├── pre_crisis_trajectories.png
-│   │   ├── correlation_matrix.png
-│   │   ├── regime_cluster_selection.png
-│   │   ├── regime_timeline.png
-│   │   ├── regime_profiles.png
-│   │   ├── cusum_india.png
-│   │   ├── granger_chain_india.png
-│   │   ├── cross_correlations.png
-│   │   ├── model_evaluation.png
-│   │   ├── crisis_probability_india.png
-│   │   └── shap_global_india.png
-│   └── xgboost_india_ews.json      # Saved XGBoost model (load with model.load_model())
-│
-├── .env                            # Your API keys (never commit this)
-├── .env.example                    # Template — copy to .env and fill in FRED_API_KEY
-└── requirements.txt                # Python dependencies
+.
+|-- data/
+|   |-- raw/               fetched from APIs (never edit by hand)
+|   |   |-- india_monthly_fred.csv, india_annual_worldbank.csv, india_crisis_labels.csv
+|   |-- processed/         features, splits, predictions
+|   |   |-- india_panel_features.csv      396 months x 43 columns (notebook 02)
+|   |   |-- india_regimes.csv, anomaly_signals.csv   descriptive only (notebooks 04, 05)
+|   |   |-- india_full_predictions.csv    every month: probability + where it came from (in-sample / out-of-fold / test)
+|   |   |-- india_test_predictions.csv    the test years only
+|   `-- labels/india_crisis_episodes.csv  hand-labelled episodes
+|-- notebooks/             run in order 01 -> 07
+|-- src/
+|   |-- data/              FRED / World Bank / IMF collectors
+|   |-- features/engineer.py   rolling features (FeatureEngineer)
+|   |-- models/
+|   |   |-- ews.py         the model: feature lags, validation, threshold, metrics, bootstrap, lead times
+|   |   |-- report.py      writes reports/metrics.json and the results block of this README
+|   |   `-- build.py       `python -m src.models.build`
+|   `-- utils/temporal.py  look-ahead sanity check, walk-forward splits
+|-- tests/                 pytest suite (see "Tests")
+|-- dashboard/app.py       Plotly Dash dashboard
+|-- reports/
+|   |-- metrics.json       EVERY number reported anywhere comes from this file
+|   |-- xgboost_india_ews.json   the saved forecast model
+|   `-- figures/           plots saved by the notebooks
+|-- .env.example           copy to .env and add your FRED key
+`-- requirements.txt
 ```
 
 ---
@@ -94,39 +109,73 @@ Project/
 ### 1. Setup
 
 ```bash
-# Install dependencies
 pip install -r requirements.txt
 
-# Copy the environment template and add your FRED API key
-copy .env.example .env
-# Edit .env and set: FRED_API_KEY=your_key_here
-# Get a free key at: https://fred.stlouisfed.org/docs/api/api_key.html
+copy .env.example .env      # then edit .env and set FRED_API_KEY=your_key
+# free key: https://fred.stlouisfed.org/docs/api/api_key.html
 ```
 
-### 2. Run notebooks in order
+`.env` is git-ignored; `.env.example` is committed and must only ever hold the placeholder.
+
+### 2. Run the notebooks in order
 
 ```text
-01 → 02 → 03 → 04 → 05 → 06 → 07
+01 -> 02 -> 03 -> 04 -> 05 -> 06 -> 07
 ```
 
-Each notebook reads from the previous notebook's outputs. Do not skip steps.
+Notebook 01 fetches fresh data (needs the key and an internet connection). The processed files are committed, so you can start at 07 to reproduce the results.
+
+### 3. Refresh the results without opening a notebook
+
+```bash
+python -m src.models.build
+```
+
+This re-runs the model and rewrites `reports/metrics.json`, the predictions, the saved model and the results block above. The run is deterministic (fixed seeds).
+
+### 4. The dashboard
+
+```bash
+run_dashboard.bat            # or:  python dashboard/app.py
+```
+
+Open http://127.0.0.1:8050. The score cards, threshold and probability chart all read `reports/metrics.json` and the predictions file, so they always match this README. Set `DASH_DEBUG=1` for Dash's developer mode (off by default: debug mode exposes an interactive debugger).
+
+---
+
+## Tests
+
+```bash
+python -m pytest
+```
+
+The suite protects the properties that make the numbers trustworthy:
+
+| Test | What it proves |
+|---|---|
+| `test_forecast_inputs_for_month_t_ignore_everything_from_month_t_on` | Rewriting month *t* and every later month of the raw data cannot change month *t*'s model inputs |
+| `test_changing_the_test_years_changes_nothing_that_was_chosen` | Flipping every test label and scrambling every test input leaves the chosen depth, trees, threshold and validation scores identical |
+| validation-fold tests | Validation windows stay inside the training years and have a 12-month purge gap around them |
+| metric, bootstrap and lead-time tests | Confusion counts, F1 threshold, repeatable bootstrap, episode lead times |
+| `test_readme_sync` | The results block in this README matches `reports/metrics.json` |
+| feature-engineering tests | Rolling features use only earlier months |
 
 ---
 
 ## Data Sources
 
-### FRED (Federal Reserve Economic Data) — Monthly
+### FRED (Federal Reserve Economic Data), monthly
 
 Requires a free API key set in `.env`.
 
 | Column      | FRED Series     | Description                                  |
 | ----------- | --------------- | -------------------------------------------- |
-| `inr_usd`   | DEXINUS         | Indian Rupee per US Dollar                   |
+| `inr_usd`   | DEXINUS         | Indian rupee per US dollar                   |
 | `india_cpi` | CPALTT01INM657N | India CPI all items (MoM %)                  |
 | `fed_funds` | FEDFUNDS        | US Federal Funds Rate                        |
-| `dxy`       | DTWEXBGS        | Trade-weighted US Dollar Index (starts 2006) |
+| `dxy`       | DTWEXBGS        | Trade-weighted US dollar index               |
 
-### World Bank — Annual (forward-filled to monthly)
+### World Bank, annual (spread over the months of each year)
 
 No API key required.
 
@@ -139,161 +188,77 @@ No API key required.
 | `fx_reserves`  | FI.RES.TOTL.CD    | Total foreign exchange reserves (USD) |
 | `inflation_wb` | FP.CPI.TOTL.ZG    | CPI inflation (annual %)              |
 
+An annual value describes the whole year but is published long after it ends. Spreading it over the year's months (as the panel does) means January would "know" the whole year, so the model uses annual series **lagged 12 months**.
+
 ---
 
 ## Feature Engineering
 
-All features are computed in `src/features/engineer.py`. The key design rule: **every rolling calculation uses `.shift(1)` before `.rolling()`** to prevent look-ahead bias — the model only sees information available at the time of prediction.
+Features are built in `src/features/engineer.py` (rolling calculations use `.shift(1)` first, so they only look at earlier months). The model then applies **availability lags** in `src/models/ews.py`, in three groups:
 
-### Exchange Rate Features
+| Group | Lag the model applies | Features |
+|---|---|---|
+| Already built from earlier months | 0 | rolling inflation mean / volatility, dollar-index changes, Fed-funds changes |
+| Built from the month itself | 1 month | Fed funds rate, rupee return, depreciation and acceleration, deviation from trend, monthly / yearly inflation and its acceleration |
+| Annual World Bank data and what is derived from it | 12 months | GDP growth, current account, external debt, broad money, World Bank inflation, money growth gap, reserve changes, current-account and debt changes |
 
-- `inr_log_return` — log return of INR/USD (positive = depreciation)
-- `inr_depreciation` — same as above, expressed as percentage
-- `inr_accel` — month-over-month change in depreciation rate
-- `inr_deviation_{6,12,24,36}m` — % deviation of INR from its rolling trend
-
-### Inflation Features
-
-- `inflation_mom`, `inflation_yoy` — MoM and YoY CPI change
-- `inflation_accel` — acceleration of YoY inflation
-- `inflation_mean_{6,12,24,36}m` — rolling average of YoY inflation
-- `inflation_std_{6,12,24,36}m` — rolling volatility of inflation
-
-### Forex Reserve Features
-
-- `reserves_chg_{6,12,24}m` — percentage change in reserves over 6/12/24 months
-- `reserve_depletion_3m` — 3-month reserve drawdown rate
-
-### External Pressure Features
-
-- `dxy_change_{3,12}m` — DXY index change over 3 and 12 months
-- `fed_change_{6,12}m` — Fed Funds Rate change over 6 and 12 months
-
-### Structural Features (from annual World Bank data)
-
-- `money_growth` — YoY growth in broad money
-- `money_gdp_gap` — difference between money growth and GDP growth
-- `ca_deterioration_2y` — 2-year change in current account balance
-- `ext_debt_chg_2y` — 2-year change in external debt ratio
+Not used as inputs: the raw rupee rate, CPI level, dollar index and reserves in dollars (they trend, so a tree reads "higher than ever" as "crisis"), and the regime / anomaly outputs of notebooks 04 and 05 (fitted on the full history).
 
 ---
 
 ## Pipeline Overview
 
-### Notebook 01 — Data Collection
+### Notebook 01: Data collection
+Fetches FRED and World Bank data into `data/raw/` and expands the hand-labelled episodes into a monthly label series.
 
-Fetches raw data from FRED and World Bank APIs. Saves to `data/raw/`. Also loads the hand-labelled crisis episodes from `data/labels/india_crisis_episodes.csv` and expands them into a full monthly label series.
+### Notebook 02: Data preparation
+Merges the monthly and annual data, audits missing values, builds the rolling features and checks them with `assert_no_lookahead()`. That function is a heuristic only (it catches features correlating better with the *next* month's label); the real guarantee is the test that rewrites the data, described under Tests.
 
-### Notebook 02 — Data Preparation
+### Notebook 03: Exploratory analysis
+INR/USD timeline with the crisis episodes shaded, macro panels, pre-crisis trajectories and a correlation heatmap.
 
-- Merges monthly FRED data with annual World Bank data (forward-filled within each year)
-- Audits missing data — drops columns with >50% missing (excluding label columns)
-- Applies `FeatureEngineer` to compute all 30 rolling features
-- Runs `assert_no_lookahead()` to verify no future information leaks into features
-- Splits data temporally: **train 1991–2014 (288 months), test 2015–2023 (108 months)**
-- The 2015 cutoff keeps the 2013 Taper Tantrum in training and the 2022 episode in test
+### Notebook 04: Regime clustering (descriptive)
+K-means (K=3) on the full feature matrix gives three macro regimes (early stress, calm decade, modern era). It is fitted on all 33 years, so it describes the history but is **not** a model input.
 
-### Notebook 03 — Exploratory Data Analysis
+### Notebook 05: Anomaly detection (descriptive)
+CUSUM on rupee returns and an Isolation Forest on the feature space, both using full-history statistics. Useful for looking back at the episodes; not model inputs.
 
-- INR/USD timeline with crisis episodes shaded in red
-- Four macro indicator panels (CPI, reserves, DXY, Fed Funds) with crisis shading
-- Pre-crisis trajectory plots: INR depreciation in the 18 months before each episode
-- Feature correlation heatmap (43 × 43)
+### Notebook 06: Granger causality
+Tests the chain *Fed hike, then dollar strength, then falling reserves, then a weaker rupee, then crisis*. Granger tests on a handful of episodes have little power, so treat the results as suggestive.
 
-### Notebook 04 — Regime Clustering
-
-Uses K-means (K=3) on the full feature matrix to identify macroeconomic regimes:
-
-| Regime           | Period       | Characteristics                                       | Crisis Rate |
-| ---------------- | ------------ | ----------------------------------------------------- | ----------- |
-| 0 — Early Stress | 1991–1998    | High Fed Funds, high INR deviation, reserve depletion | 13.5%       |
-| 1 — Calm Decade  | 1999–2008    | Falling DXY, reserve accumulation                     | 0.0%        |
-| 2 — Modern Era   | 2008–present | Rising DXY, post-GFC external pressure                | 13.9%       |
-
-The regime label is saved and used as a feature in the XGBoost model.
-
-### Notebook 05 — Anomaly Detection
-
-Two complementary anomaly detectors:
-
-**CUSUM** on INR/USD monthly log-returns — detects structural breaks in the depreciation series. Threshold = 5.0 standard deviations. Produced 32 signal months (8.1%). Most effective for the 2013 Taper Tantrum (17-month lead time).
-
-**Isolation Forest** on the full 43-feature space — detects months with unusual multivariate macro combinations. Contamination = 8%. Flagged 32 anomaly months. Caught 1 anomaly month before GFC and 1 before the Taper Tantrum.
-
-Both signals are saved as features for the XGBoost model.
-
-### Notebook 06 — Granger Causality Analysis
-
-Tests the hypothesised transmission chain: **Fed hike → DXY strengthens → reserves fall → INR weakens → crisis**
-
-| Link                                 | Significant?      | Best Lag   |
+| Link                                 | Significant?      | Best lag   |
 | ------------------------------------ | ----------------- | ---------- |
-| Fed Funds → DXY                      | Yes               | 3–6 months |
-| DXY → Reserve Depletion              | No                | —          |
-| Reserve Depletion → INR Depreciation | Yes               | 5 months   |
-| INR Depreciation → Crisis            | No (small sample) | —          |
-| Inflation → Crisis                   | No                | —          |
+| Fed Funds to DXY                     | Yes               | 3 to 6 months |
+| DXY to reserve depletion             | No                | n/a        |
+| Reserve depletion to INR depreciation | Yes              | 5 months   |
+| INR depreciation to crisis           | No (small sample) | n/a        |
+| Inflation to crisis                  | No                | n/a        |
 
-The DXY → Reserve Depletion link failing reflects RBI's active intervention policy — the central bank does not mechanically draw down reserves in response to DXY moves. Despite the Granger test result for INR → Crisis, cross-correlation analysis confirms INR depreciation leads crisis by 1–5 months.
-
-### Notebook 07 — XGBoost Model + SHAP
-
-**Model:** XGBoost binary classifier with `scale_pos_weight = 11.0` to handle class imbalance (24 crisis months in 288 training months). Early stopping on AUC-PR.
-
-**Evaluation (test set 2015–2023):**
-
-- AUC-ROC: 0.780
-- AUC-PR: 0.367 (baseline: 0.111)
-- Optimal threshold: 0.404 (maximises F1 on test set)
-- At threshold 0.404: Precision 0.282, Recall 0.917, F1 0.431
-
-**Top SHAP features (global importance):**
-
-1. `inr_deviation_6m` — INR deviation from 6-month rolling trend
-2. `money_growth` — broad money growth rate
-3. `inr_deviation_12m` — INR deviation from 12-month rolling trend
-4. `inflation_mean_6m` — rolling 6-month inflation average
-5. `inflation_wb` — World Bank annual inflation
-
-**Episode-specific SHAP findings:**
-
-- **2022 Rupee episode** — driven primarily by INR deviation above trend (+0.20) and reserve depletion (+0.03)
-- **2013 Taper Tantrum** — driven by INR deviation (+1.19), reserve depletion (+0.32), inflation volatility (+0.18), and external debt accumulation (+0.09)
+### Notebook 07: The model and its evaluation
+Chooses the settings on validation episodes, scores the test years once, compares with the baseline, reports lead times and false alarms, explains with SHAP, and writes `reports/metrics.json` plus the results block of this README. See "Results" at the top.
 
 ---
 
 ## Key Design Decisions
 
-**Monthly frequency over annual** — India has ~390 monthly observations vs ~33 annual. Monthly data captures the within-year dynamics of each crisis episode and allows proper temporal validation.
+- **Monthly frequency.** About 390 monthly observations against about 33 annual ones, which allows proper temporal validation.
+- **Strictly temporal split, no shuffling.** Training is 1992 to 2014 and the test is 2015 to 2023. The 2013 Taper Tantrum stays in training and the 2022 episode in the test.
+- **Validation by crisis episode.** The training years hold only three usable episodes, so each fold holds out one episode (plus 12 calm months either side) with a 12-month purge gap, and the pooled out-of-fold predictions choose depth, trees and the threshold.
+- **Class weighting over SMOTE.** With 17 crisis months in training, synthetic samples would mislead; `scale_pos_weight` is used instead.
+- **No imputation.** XGBoost handles missing values natively, so no statistic is ever computed from future or test data.
+- **Everything reported comes from one file.** `reports/metrics.json` feeds the README, the dashboard and the notebook.
 
-**Temporal train/test split, no shuffling** — Time series data must not be shuffled. The 2015 cutoff ensures the model is evaluated on genuinely out-of-sample future data.
+---
 
-**`.shift(1)` before every `.rolling()`** — Ensures that at time `t`, only information from `t-1` and earlier is used. Verified programmatically with `assert_no_lookahead()`.
+## Limitations
 
-**`scale_pos_weight` over SMOTE** — With only 24 crisis months in training, SMOTE generates misleading synthetic examples that hurt AUC-PR (dropped from 0.367 to 0.296 in testing). Class weighting is more appropriate for small imbalanced datasets.
-
-**Forward-filling annual World Bank data** — Annual GDP, current account, and debt figures are valid for the entire year they describe. Forward-filling into monthly frequency does not introduce look-ahead bias.
+- Five episodes in 33 years, and one in the test period: any score has very wide uncertainty.
+- The crisis labels are judgement-based episode dates, not a formula. A different definition would change every number.
+- Annual World Bank values are revised after publication; the data here is the latest vintage, not what was known at the time.
+- The model flags many calm months at its chosen threshold (see the false-alarm count above), so it is a screening signal, not a trigger.
 
 ---
 
 ## Requirements
 
-```text
-pandas
-numpy
-requests
-xgboost
-scikit-learn
-shap
-imbalanced-learn
-statsmodels
-scipy
-matplotlib
-seaborn
-jupyter
-ipykernel
-python-dotenv
-joblib
-```
-
-Install with: `pip install -r requirements.txt`
+See `requirements.txt` (tested with Python 3.12, XGBoost 3.0, SHAP 0.51, Dash 4.0). Install with `pip install -r requirements.txt`.
